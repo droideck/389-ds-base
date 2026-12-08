@@ -6,6 +6,8 @@
 # See LICENSE for details.
 # --- END COPYRIGHT BLOCK ---
 #
+import errno
+import fcntl
 import logging
 import os
 import shutil
@@ -167,6 +169,53 @@ def test_missing_backend(topo):
     restore_task.create(properties=task_properties)
     restore_task.wait()
     assert restore_task.get_exit_code() != 0
+
+
+@pytest.mark.skipif(get_default_db_lib() != "mdb", reason="MDB directory locking")
+def test_busy_restore_preserves_index_config(topo, request):
+    """A busy restore preserves the live index configuration and data file.
+
+    :id: 136d3a24-9bdf-4bb7-a18c-d2ee61ce3d01
+    :setup: Standalone MDB instance
+    :steps:
+        1. Back up an equality index, then change its live type to presence.
+        2. Hold the shared database directory lock used by dbscan and request a restore.
+        3. Release the lock and retry the same restore.
+    :expectedresults:
+        1. The backup succeeds.
+        2. Restore reports the lock conflict and preserves the live index type and file.
+        3. Restore succeeds and reinstates the backed-up index type.
+    """
+    inst = topo.standalone
+    indexes = Backends(inst).get(DEFAULT_SUFFIX).get_indexes()
+    index = indexes.create(properties={'cn': 'carLicense', 'nsSystemIndex': 'false',
+                                       'nsIndexType': 'eq'})
+    request.addfinalizer(index.delete)
+
+    backup = inst.backup_online()
+    archive = backup.get_attr_val_utf8('nsArchiveDir')
+    request.addfinalizer(lambda: shutil.rmtree(archive, ignore_errors=True))
+    backup.wait()
+    assert backup.get_exit_code() == 0
+    index.replace('nsIndexType', 'pres')
+
+    data = os.path.join(inst.dbdir, 'data.mdb')
+    original = os.stat(data).st_ino
+    directory = os.open(inst.dbdir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_SH)
+        restore = inst.restore_online(archive)
+        restore.wait()
+        assert restore.get_exit_code() == errno.EWOULDBLOCK
+        assert index.get_attr_vals_utf8('nsIndexType') == ['pres']
+        assert os.stat(data).st_ino == original
+    finally:
+        os.close(directory)
+
+    restore = inst.restore_online(archive)
+    restore.wait()
+    assert restore.get_exit_code() == 0
+    assert index.get_attr_vals_utf8('nsIndexType') == ['eq']
 
 
 @pytest.mark.skipif(ds_is_older('1.4.1'), reason="Not implemented")

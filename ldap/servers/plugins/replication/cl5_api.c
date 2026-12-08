@@ -1463,6 +1463,11 @@ _cldb_CheckAndSetEnv(Slapi_Backend *be, cldb_Handle *cldb)
         return CL5_SUCCESS;
     }
 
+    /* MDB resolves its environment at transaction admission. Do not keep
+     * a raw MDB_env pointer across online compaction. */
+    if (dblayer_is_lmdb(be)) {
+        return CL5_SUCCESS;
+    }
     rc = slapi_back_get_info(be, BACK_INFO_DBENV, (void **)&dbEnv);
 
     if (rc == 0 && dbEnv) {

@@ -6,13 +6,16 @@
 # See LICENSE for details.
 # --- END COPYRIGHT BLOCK ---
 #
+from pathlib import Path
 import re
 import time
 
 import pytest
 
 from lib389._constants import DEFAULT_BENAME, DEFAULT_SUFFIX, REPLICA_RUV_UUID
-from lib389.backend import DatabaseConfig
+from lib389.backend import Backend, DatabaseConfig
+from lib389.idm.domain import Domain
+from lib389.idm.organizationalunit import OrganizationalUnits
 from lib389.idm.user import UserAccounts
 from lib389.replica import Replicas, ReplicationManager
 from lib389.tasks import DBCompactTask
@@ -52,20 +55,35 @@ def _wait_for_checkpoint(inst, rid, csn):
         time.sleep(0.5)
 
 
+@pytest.fixture
+def fragmented_suffix(topology_m2, request):
+    a = topology_m2.ms['supplier1']
+    suffix = 'dc=compact-local'
+    backend = Backend(a).create(properties={'cn': 'compact-local', 'nsslapd-suffix': suffix})
+    request.addfinalizer(backend.delete)
+    root = Domain(a, suffix).create(properties={'dc': 'compact-local', 'description': 'keep'})
+    units = OrganizationalUnits(a, suffix)
+    payload = 'q' * 65536
+    entries = [units.create(properties={'ou': str(n), 'description': payload}) for n in range(64)]
+    for entry in entries:
+        entry.delete()
+    return root
+
+
 @pytest.mark.parametrize('restart', [False, True])
-def test_compact_preserves_backlog(topology_m2, restart):
+def test_compact_preserves_backlog(topology_m2, fragmented_suffix, restart):
     """Incremental replication delivers the whole pending backlog after MDB compaction.
 
     :id: 076565f5-91c2-4fd0-beaa-5afc557ad620
     :parametrized: yes
-    :setup: Two MDB suppliers with deferred RUV saves
+    :setup: Two MDB suppliers with deferred RUV saves and free pages from a second suffix
     :steps:
         1. Pause A to B, then add and modify 32 users on A.
         2. Compare A's stored and live RUV, compact A, and optionally restart it.
         3. Resume A to B and write a new replication marker.
     :expectedresults:
         1. B has none of the new users.
-        2. The stored RUV lags before compaction and catches up during the task.
+        2. A installs a smaller file with an up-to-date checkpoint and retains the second suffix.
         3. B receives the marker and all 32 entries with their modified descriptions.
     """
     a, b = topology_m2.ms['supplier1'], topology_m2.ms['supplier2']
@@ -92,6 +110,8 @@ def test_compact_preserves_backlog(topology_m2, restart):
             expected[entry.dn.lower()] = value
         assert not peer.filter(user_filter)
 
+        data = Path(a.dbdir) / 'data.mdb'
+        before = data.stat()
         # LDAP returns the live RUV. dbscan reads the stored RUV tombstone.
         live = replica.get_maxcsn(rid)
         stored = _stored_maxcsn(a, rid)
@@ -100,10 +120,14 @@ def test_compact_preserves_backlog(topology_m2, restart):
         task.create()
         task.wait(timeout=120)
         assert task.get_exit_code() == 0
+        after = data.stat()
+        assert after.st_ino != before.st_ino
+        assert after.st_size < before.st_size
         assert _stored_maxcsn(a, rid) >= live
         if restart:
             a.restart()
 
+        assert fragmented_suffix.get_attr_val_utf8('description') == 'keep'
         agmt.resume()
         repl.wait_for_replication(a, b)
         assert {entry.dn.lower(): entry.get_attr_val_utf8('description')

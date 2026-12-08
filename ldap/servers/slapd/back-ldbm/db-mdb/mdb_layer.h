@@ -120,7 +120,6 @@ typedef struct
 /* database instance context (on which dbi_db_t is mapped) */
 typedef struct
 {
-    MDB_env *env;                 /* Database environment */
     const char *dbname;           /* database name (for example userroot/entryid.db) */
     dbistate_t state;             /* state (also stored in __DBNAMES database) */
     MDB_dbi dbi;                  /* The handle */
@@ -168,9 +167,11 @@ typedef struct dbmdb_ctx_t
     dbmdb_limits_t limits;         /* Limits */
     dbmdb_info_t info;             /* Other information */
     char home[MAXPATHLEN];         /* Home directory */
+    int home_fd;                  /* held while this environment is open */
     pthread_mutex_t dbis_lock;     /* protects dbis access */
     pthread_mutex_t rcmutex;       /* recnum cache mutex */
-    pthread_mutex_t perf_lock;     /* txn perf mutex */
+    bool compact_failed;           /* a file switch failed and rollback was unsuccessful */
+    bool raw_env_exported;         /* BACK_INFO_DBENV has no release operation */
     dbmdb_dbi_t *dbi_slots;        /* dbi instances array directly indexed by mdb dbi indices (startcfg.dbmdb_max_dbs slots) */
                                    /* Note: element in above table are only removed when db env get closed */
     void *dbis_treeroot;           /* dbi name to slot btree root (cf man tsearch) */
@@ -492,6 +493,9 @@ int dbmdb_open_all_files(dbmdb_ctx_t *ctx, backend *be);
 dbmdb_dbi_t **dbmdb_list_dbis(dbmdb_ctx_t *ctx, backend *be, char *fname, int islocked, int *size);
 int dbmdb_open_cursor(dbmdb_cursor_t *dbicur, dbmdb_ctx_t *ctx, dbmdb_dbi_t *dbi, int flags);
 int dbmdb_close_cursor(dbmdb_cursor_t *dbicur, int rc);
+int dbmdb_compact_open_home(dbmdb_ctx_t *ctx, int readonly, bool exclusive);
+int dbmdb_compact_bind_dbis(dbmdb_ctx_t *ctx, MDB_env *copy, size_t snapshot, PRBool staged);
+int dbmdb_open_env(dbmdb_ctx_t *ctx, const char *dir, unsigned flags, mdb_mode_t mode, MDB_env **env);
 int dbmdb_make_env(dbmdb_ctx_t *ctx, int readOnly, mdb_mode_t mode);
 void dbmdb_ctx_close(dbmdb_ctx_t *ctx);
 int dbmdb_dbitxn_begin(dbmdb_cursor_t *dbicur, const char *funcname, MDB_txn *parent, int readonly);
@@ -513,7 +517,9 @@ void dbmdb_free_stats(dbmdb_stats_t **stats);
 int dbmdb_reset_vlv_file(backend *be, const char *filename);
 bool dbmdb_is_env_open(void);
 
-/* mdb_txn.c */
+/* mdb_txn.c: guards transaction counts and environment replacement, including
+ * DBENV queries by plugins before a database has opened. */
+extern pthread_mutex_t dbmdb_txn_lock;
 void shutdown_mdbtxn(void);
 int dbmdb_start_txn(const char *funcname, dbi_txn_t *parent_txn, int flags, dbi_txn_t **txn);
 int dbmdb_end_txn(const char *funcname, int rc, dbi_txn_t **txn);

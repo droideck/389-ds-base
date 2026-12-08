@@ -737,26 +737,6 @@ dbmdb_delete_instance_dir(backend *be)
 }
 
 
-/* delete an entire db/ directory, including all instances under it!
- * this is used mostly for restores.
- * dblayer is assumed to be closed.
- */
-int
-dbmdb_delete_db(struct ldbminfo *li)
-{
-    char path[MAXPATHLEN];
-
-    PR_snprintf(path, MAXPATHLEN, "%s/%s", MDB_CONFIG(li)->home, DBMAPFILE);
-    unlink(path);
-    PR_snprintf(path, MAXPATHLEN, "%s/lock.mdb", MDB_CONFIG(li)->home);
-    unlink(path);
-    PR_snprintf(path, MAXPATHLEN, "%s/INFO.mdb", MDB_CONFIG(li)->home);
-    unlink(path);
-
-    return 0;
-}
-
-
 /*
  * Return the current size of the database (in bytes).
  */
@@ -1063,6 +1043,60 @@ dbmdb_restore_file(struct ldbminfo *li, Slapi_Task *task, const char *src_dir, c
     return 0;
 }
 
+/* A restore can be the first operation after an interrupted compact switch.
+ * Recover the journal before unlinking anything, then keep the directory
+ * exclusively locked until the replacement pair is ready to open. */
+static int
+dbmdb_replace_db_files(struct ldbminfo *li, char *src_dir, Slapi_Task *task)
+{
+    dbmdb_ctx_t *ctx = MDB_CONFIG(li);
+    const char *files[] = {DBMAPFILE, "lock.mdb", INFOFILE};
+    int rc;
+
+    if (ctx->env) {
+        return EBUSY;
+    }
+    rc = dbmdb_compact_open_home(ctx, 0, true);
+    if (rc) {
+        return rc == ENOENT && !src_dir ? 0 : rc;
+    }
+    /* Verification applies the backup's index configuration. Only change it
+     * after readers have been excluded and the restore can replace the data. */
+    if (src_dir && dbmdb_dse_conf_verify(li, src_dir)) {
+        slapi_log_err(SLAPI_LOG_ERR, "dbmdb_restore", "Backup directory %s is not compatible "
+                                                      "with current configuration.\n", src_dir);
+        if (task) {
+            slapi_task_log_notice(task, "Restore: backup directory %s is not compatible "
+                                        "with current configuration.", src_dir);
+        }
+        rc = LDAP_UNWILLING_TO_PERFORM;
+        goto done;
+    }
+
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        if (unlinkat(ctx->home_fd, files[i], 0) && errno != ENOENT) {
+            rc = errno;
+            break;
+        }
+    }
+    if (!rc && src_dir) {
+        rc = dbmdb_restore_file(li, task, src_dir, DBMAPFILE);
+        if (!rc) {
+            rc = dbmdb_restore_file(li, task, src_dir, INFOFILE);
+        }
+    }
+done:
+    close(ctx->home_fd);
+    ctx->home_fd = -1;
+    return rc;
+}
+
+int
+dbmdb_delete_db(struct ldbminfo *li)
+{
+    return dbmdb_replace_db_files(li, NULL, NULL);
+}
+
 int
 dbmdb_restore(struct ldbminfo *li, char *src_dir, Slapi_Task *task)
 {
@@ -1116,27 +1150,9 @@ dbmdb_restore(struct ldbminfo *li, char *src_dir, Slapi_Task *task)
         slapi_ch_free_string(&pathname);
     }
 
-    /* Check that current backend instance are compatible with backup. */
-    /* And reset index configuration to the backup one */
-    tmp_rval = dbmdb_dse_conf_verify(li, src_dir);
-    if (tmp_rval != 0) {
-        slapi_log_err(SLAPI_LOG_ERR, "dbmdb_restore", "Backup directory %s is not compatible "
-                                                      "with current configuration.\n", src_dir);
-        if (task) {
-            slapi_task_log_notice(task, "Restore: backup directory %s is not compatible "
-                                        "with current configuration.", src_dir);
-        }
-        return LDAP_UNWILLING_TO_PERFORM;
-    }
-
-    /* We delete the existing database */
     dbmdb_ctx_close(li->li_dblayer_config);
-    dbmdb_delete_db(li);
-
-    /* Copy db and info files */
-    if (dbmdb_restore_file(li, task, src_dir, DBMAPFILE) ||
-        dbmdb_restore_file(li, task, src_dir, INFOFILE)) {
-        return_value = -1;
+    return_value = dbmdb_replace_db_files(li, src_dir, task);
+    if (return_value) {
         goto error_out;
     }
 
@@ -1363,8 +1379,15 @@ dbmdb_get_info(Slapi_Backend *be, int cmd, void **info)
 
     switch (cmd) {
     case BACK_INFO_DBENV:
-        *(MDB_env **)info = ctx->env;
-        rc = 0;
+        /* This API has no release operation. Once exported, the handle
+         * must remain valid for the lifetime of this environment. */
+        pthread_mutex_lock(&dbmdb_txn_lock);
+        *(MDB_env **)info = ctx->compact_failed ? NULL : ctx->env;
+        if (*info) {
+            ctx->raw_env_exported = true;
+        }
+        rc = ctx->compact_failed ? MDB_PANIC : 0;
+        pthread_mutex_unlock(&dbmdb_txn_lock);
         break;
     case BACK_INFO_DBENV_OPENFLAGS:
         *(int *)info = ctx->readonly ? MDB_RDONLY : 0;
@@ -1590,6 +1613,8 @@ dbi_error_t dbmdb_map_error(const char *funcname, int err)
             return DBI_RC_SUCCESS;
         case DBI_RC_BUFFER_SMALL:
             return DBI_RC_BUFFER_SMALL;
+        case MDB_PANIC:
+            return DBI_RC_RUNRECOVERY;
         case MDB_KEYEXIST:
             return DBI_RC_KEYEXIST;
         case MDB_NOTFOUND:
@@ -2554,16 +2579,23 @@ int dbmdb_public_db_op(dbi_db_t *db,  dbi_txn_t *txn, dbi_op_t op, dbi_val_t *ke
     MDB_val dbmdb_data = {0};
     MDB_txn *mdb_txn = TXN(txn);
     dbmdb_dbi_t *dbmdb_db = (dbmdb_dbi_t*)db;
-    MDB_dbi dbi = dbmdb_db->dbi;
+    MDB_dbi dbi;
     dbi_txn_t *ltxn = NULL;
     int rc = 0;
 
+    if (op == DBI_OP_CLOSE) {
+        return DBI_RC_SUCCESS; /* MDB DBIs live for the life of the environment. */
+    }
     dbmdb_dbival2dbt(key, &dbmdb_key, PR_FALSE);
     dbmdb_dbival2dbt(data, &dbmdb_data, PR_FALSE);
     if (!txn) {
         rc = START_TXN(&ltxn, NULL, ((op == DBI_OP_GET) ? TXNFL_RDONLY : 0));
+        if (rc) {
+            return dbmdb_map_error(__FUNCTION__, rc);
+        }
         mdb_txn = TXN(ltxn);
     }
+    dbi = dbmdb_db->dbi;
     switch (op)
     {
         case DBI_OP_GET:
@@ -2578,21 +2610,23 @@ int dbmdb_public_db_op(dbi_db_t *db,  dbi_txn_t *txn, dbi_op_t op, dbi_val_t *ke
         case DBI_OP_DEL:
             rc = MDB_DEL(mdb_txn, dbi, &dbmdb_key, dbmdb_data.mv_data ? &dbmdb_data : NULL);
             break;
-        case DBI_OP_CLOSE:
-            /* No need to close db instances with lmdb */
-            break;
         default:
             /* Unknown db operation */
             PR_ASSERT(op != op);
             rc = DBI_RC_UNSUPPORTED;
             break;
     }
-    if (ltxn) {
-        rc = END_TXN(&ltxn, rc);
-    }
     rc = dbmdb_map_error(__FUNCTION__, rc);
+    /* GET returns pointers into the transaction's mapping. Finish copying
+     * them before releasing the transaction and its environment pin. */
     rc = dbmdb_dbt2dbival(&dbmdb_key, key, PR_TRUE, rc);
     rc = dbmdb_dbt2dbival(&dbmdb_data, data, PR_TRUE, rc);
+    if (ltxn) {
+        int end_rc = END_TXN(&ltxn, rc);
+        if (!rc) {
+            rc = dbmdb_map_error(__FUNCTION__, end_rc);
+        }
+    }
     return rc;
 }
 
@@ -2729,6 +2763,9 @@ dbmdb_get_page_count(dbi_db_t *db, uint32_t *count)
     int rc = 0;
 
     rc = START_TXN(&txn, txn, TXNFL_RDONLY);
+    if (rc) {
+        return dbmdb_map_error(__FUNCTION__, rc);
+    }
     rc = mdb_stat(TXN(txn), dbmdb_db->dbi, &stats);
     if (rc == 0) {
         *count = stats.ms_branch_pages + stats.ms_leaf_pages + stats.ms_overflow_pages;
@@ -2846,8 +2883,9 @@ dbmdb_public_private_close(struct ldbminfo *li, dbi_env_t **env, dbi_db_t **db)
     if (*db)
         dbmdb_public_db_op(*db, NULL, DBI_OP_CLOSE, NULL, NULL);
     *db = NULL;
-    if (*env)
-        mdb_env_close((MDB_env*)*env);
+    if (*env) {
+        dbmdb_ctx_close(MDB_CONFIG(li));
+    }
     *env = NULL;
     return 0;
 }
@@ -2986,13 +3024,13 @@ error:
     /* check for allids value */
     if (idl == NULL) {
         slapi_log_err(SLAPI_LOG_TRACE, "dbmdb_idl_new_fetch", "%s failed (attribute: %s). error is %d (%s).\n",
-                      (char *)key.mv_data, index_id, rc, mdb_strerror(rc));
+                      (char *)inkey->data, index_id, rc, mdb_strerror(rc));
     } else if (idl->b_nids == 1 && idl->b_ids[0] == ALLID) {
         slapi_log_err(SLAPI_LOG_TRACE, "dbmdb_idl_new_fetch", "%s returns allids (attribute: %s)\n",
-                      (char *)key.mv_data, index_id);
+                      (char *)inkey->data, index_id);
     } else {
         slapi_log_err(SLAPI_LOG_TRACE, "dbmdb_idl_new_fetch", "%s returns nids=%lu (attribute: %s)\n",
-                      (char *)key.mv_data, (u_long)IDL_NIDS(idl), index_id);
+                      (char *)inkey->data, (u_long)IDL_NIDS(idl), index_id);
     }
 
     *flag_err = rc;

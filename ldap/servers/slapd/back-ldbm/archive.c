@@ -92,21 +92,6 @@ ldbm_reserve_instances(struct ldbminfo *li, Slapi_Task *task)
 int
 ldbm_temporary_close_all_instances(Slapi_PBlock *pb)
 {
-    struct ldbminfo *li;
-    Slapi_Task *task;
-    slapi_pblock_get(pb, SLAPI_PLUGIN_PRIVATE, &li);
-    slapi_pblock_get(pb, SLAPI_BACKEND_TASK, &task);
-    if (ldbm_reserve_instances(li, task)) {
-        return -1;
-    }
-    ldbm_close_reserved_instances(pb);
-    return 0;
-}
-
-/* The caller owns every instance and controls when they are released. */
-int
-ldbm_close_reserved_instances(Slapi_PBlock *pb)
-{
     Object *inst_obj;
     ldbm_instance *inst;
     struct ldbminfo *li;
@@ -114,6 +99,9 @@ ldbm_close_reserved_instances(Slapi_PBlock *pb)
 
     slapi_pblock_get(pb, SLAPI_PLUGIN_PRIVATE, &li);
     slapi_pblock_get(pb, SLAPI_BACKEND_TASK, &task);
+    if (ldbm_reserve_instances(li, task)) {
+        return -1;
+    }
 
     /* now take down ALL BACKENDS and changelog */
     for (inst_obj = objset_first_obj(li->li_instance_set); inst_obj;
@@ -134,49 +122,8 @@ ldbm_close_reserved_instances(Slapi_PBlock *pb)
      * can shutdown the dblayer -- this closes all instances too.
      * Use DBLAYER_RESTORE_MODE to prevent loss of perfctr memory.
      */
-    return dblayer_close(li, DBLAYER_RESTORE_MODE);
-}
-
-int
-ldbm_restart_temporary_closed_instances(Slapi_PBlock *pb)
-{
-    Object *inst_obj;
-    int32_t ret;
-    int32_t return_value = -1;
-    ldbm_instance *inst = NULL;
-    struct ldbminfo *li;
-    Slapi_Task *task;
-
-    slapi_pblock_get(pb, SLAPI_PLUGIN_PRIVATE, &li);
-    slapi_pblock_get(pb, SLAPI_BACKEND_TASK, &task);
-
-    return_value = dblayer_start(li, DBLAYER_NORMAL_MODE);
-    if (return_value) {
-        slapi_log_err(SLAPI_LOG_ERR, "ldbm_restart_temporary_closed_instances",
-                      "Unable to start database in [%s]\n", li->li_directory);
-        return return_value;
-    }
-
-    /* bring all backends and changelog back online */
-    plugin_call_plugins(pb, SLAPI_PLUGIN_BE_POST_OPEN_FN);
-    for (inst_obj = objset_first_obj(li->li_instance_set); inst_obj;
-         inst_obj = objset_next_obj(li->li_instance_set, inst_obj)) {
-        inst = (ldbm_instance *)object_get_data(inst_obj);
-        ret = dblayer_instance_start(inst->inst_be, DBLAYER_NORMAL_MODE);
-        if (ret != 0) {
-            return_value = ret;
-            slapi_log_err(SLAPI_LOG_ERR,
-                          "ldbm_restart_temporary_closed_instances", "Unable to restart '%s'\n",
-                          inst->inst_name);
-            if (task) {
-                slapi_task_log_notice(task, "Unable to restart '%s'", inst->inst_name);
-            }
-        } else {
-            slapi_mtn_be_enable(inst->inst_be);
-            instance_clear_busy(inst);
-        }
-    }
-    return return_value;
+    dblayer_close(li, DBLAYER_RESTORE_MODE);
+    return 0;
 }
 
 int
@@ -335,6 +282,7 @@ ldbm_back_ldbm2archive(Slapi_PBlock *pb)
         return -1;
     }
 
+    /* Take admission before rotating any existing backup directory. */
     if (!run_from_cmdline && slapi_begin_backend_maintenance(PR_FALSE)) {
         return LDAP_BUSY;
     }

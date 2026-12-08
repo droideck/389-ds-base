@@ -1502,6 +1502,10 @@ main(int argc, char **argv)
                 printf(" %s %s\n", ptdbs->filename, ptdbs->info);
                 ptdbs++;
             }
+        } else {
+            fprintf(stderr, "Cannot list %s databases in %s\n", dbimpl_name, filename);
+            ret = 1;
+            goto done;
         }
         free(dbs);
         ret = 0;

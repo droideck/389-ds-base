@@ -16,8 +16,9 @@
 #define TXN_MAGIC1                              0xdeadbeefdeadbeefL
 
 #define GET_HRTIME(hrtime) clock_gettime(CLOCK_THREAD_CPUTIME_ID, hrtime);
-#define PERF_LOCK()      pthread_mutex_lock(&g_ctx->perf_lock);
-#define PERF_UNLOCK()    pthread_mutex_unlock(&g_ctx->perf_lock);
+pthread_mutex_t dbmdb_txn_lock = PTHREAD_MUTEX_INITIALIZER;
+#define PERF_LOCK()      pthread_mutex_lock(&dbmdb_txn_lock);
+#define PERF_UNLOCK()    pthread_mutex_unlock(&dbmdb_txn_lock);
 
 /* transaction context (on which dbi_txn_t is mapped) */
 typedef struct dbmdb_txn_t {
@@ -48,7 +49,13 @@ cleanup_mdbtxn_stack(void *arg)
     while (txn) {
         txn2 = txn->parent;
         if (dbmdb_is_env_open()) {
+            dbmdb_perfctrs_txn_t *perf = (txn->flags & TXNFL_RDONLY) ?
+                                          &g_ctx->perf_rotxn : &g_ctx->perf_rwtxn;
             TXN_ABORT(TXN(txn));
+            PERF_LOCK();
+            perf->nbactive--;
+            perf->nbabort++;
+            PERF_UNLOCK();
         }
         slapi_ch_free((void**)&txn);
         txn = txn2;
@@ -127,6 +134,7 @@ int dbmdb_start_txn(const char *funcname, dbi_txn_t *parent_txn, int flags, dbi_
     MDB_txn *mtxn = NULL;
     int rc = 0;
 
+    *txn = NULL;
     /* If parent is explicitly provided, we need to generate a sub txn */
     /* otherwise we use the txn that is pushed in the thread local storage stack */
 
@@ -174,6 +182,10 @@ int dbmdb_start_txn(const char *funcname, dbi_txn_t *parent_txn, int flags, dbi_
     /* Here we need to open a new txn */
     perf = (flags & TXNFL_RDONLY) ? &g_ctx->perf_rotxn : &g_ctx->perf_rwtxn;
     PERF_LOCK();
+    if (g_ctx->compact_failed) {
+        PERF_UNLOCK();
+        return MDB_PANIC;
+    }
     perf->nbwaiting++;
     PERF_UNLOCK();
 
@@ -183,7 +195,9 @@ int dbmdb_start_txn(const char *funcname, dbi_txn_t *parent_txn, int flags, dbi_
     slapi_timespec_diff(&hr_time_now, &hr_time_start, &hr_elapsed);
     PERF_LOCK();
     perf->nbwaiting--;
-    perf->nbactive++;
+    if (rc == 0) {
+        perf->nbactive++;
+    }
     cumul_time(&hr_elapsed, &perf->granttime);
     PERF_UNLOCK();
 

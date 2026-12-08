@@ -279,6 +279,10 @@ dbmdb_dbmonitor_search(Slapi_PBlock *pb __attribute__((unused)),
     (void) stat(buf, &mapstat);
 
     stats = dbdmd_gather_stats(MDB_CONFIG(li), NULL);
+    if (!stats) {
+        *returncode = LDAP_UNAVAILABLE;
+        return SLAPI_DSE_CALLBACK_ERROR;
+    }
     /*  Note: envstat has no interest (looks like the empty default database)
     PR_snprintf(buf, sizeof(buf), "%u", stats->envstat.ms_psize);
     MSET("dbiPageSize");

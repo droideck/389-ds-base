@@ -243,18 +243,163 @@ int dbmdb_update_dbi_cmp_fn(dbmdb_ctx_t *ctx, dbmdb_dbi_t *dbi, value_compare_fn
     }
 
     if (!has_txn) {
-        rc = START_TXN(&txn2, NULL, 0);
+        /* mdb_set_compare changes the process-local DBI table and accepts a
+         * read transaction. Keep the environment pinned while installing it. */
+        rc = START_TXN(&txn2, NULL, TXNFL_RDONLY);
         if (rc) {
            return rc;
         }
         txn = TXN(txn2);
+        pthread_mutex_lock(&ctx->dbis_lock);
     }
-    mdb_set_compare(txn, dbi->dbi, cmp_fn2);
-    MDB_DBG_SET_FN("mdb_set_compare", dbi->dbname, txn, dbi->dbi, cmp_fn2);
-    dbi->cmp_fn = cmp_fn;
+    if (!dbi->cmp_fn) {
+        rc = mdb_set_compare(txn, dbi->dbi, cmp_fn2);
+        MDB_DBG_SET_FN("mdb_set_compare", dbi->dbname, txn, dbi->dbi, cmp_fn2);
+    }
+    if (!rc) {
+        __atomic_store_n(&dbi->cmp_fn, cmp_fn, __ATOMIC_RELEASE);
+    }
 
-    if (!has_txn)
+    if (!has_txn) {
+        pthread_mutex_unlock(&ctx->dbis_lock);
         rc = END_TXN(&txn2, rc);
+    }
+    return rc;
+}
+
+/* A compact copy may change page numbers and tree shape. Compare the
+ * entry and changelog records, including the RUV tombstone, by key/value. */
+static int
+verify_compacted_records(MDB_txn *source, MDB_txn *dest, MDB_dbi db)
+{
+    MDB_cursor *old = NULL, *copy = NULL;
+    MDB_val oldkey, newkey, oldval, newval;
+    int rc = mdb_cursor_open(source, db, &old);
+    if (rc == 0) {
+        rc = mdb_cursor_open(dest, db, &copy);
+    }
+    for (MDB_cursor_op op = MDB_FIRST; rc == 0; op = MDB_NEXT) {
+        int original = mdb_cursor_get(old, &oldkey, &oldval, op);
+        int compacted = mdb_cursor_get(copy, &newkey, &newval, op);
+        if (original == MDB_NOTFOUND && compacted == MDB_NOTFOUND) {
+            break;
+        }
+        if (original || compacted) {
+            rc = original ? original : compacted;
+        } else if (oldkey.mv_size != newkey.mv_size || oldval.mv_size != newval.mv_size ||
+                   memcmp(oldkey.mv_data, newkey.mv_data, oldkey.mv_size) ||
+                   memcmp(oldval.mv_data, newval.mv_data, oldval.mv_size)) {
+            rc = MDB_CORRUPTED;
+        }
+    }
+    if (copy) {
+        mdb_cursor_close(copy);
+    }
+    if (old) {
+        mdb_cursor_close(old);
+    }
+    return rc;
+}
+
+/* Keep the wrapper and numeric DBI of every index and changelog. Active
+ * backends cache wrapper addresses and the syntax comparator is selected by
+ * slot number. Preserve holes left by deleted indexes until every later DBI
+ * has been opened, then drop the temporary names in this same transaction. */
+int
+dbmdb_compact_bind_dbis(dbmdb_ctx_t *ctx, MDB_env *copy, size_t snapshot, PRBool staged)
+{
+    MDB_txn *source = NULL, *dest = NULL;
+    MDB_dbi catalog;
+    MDB_dbi *verify = (MDB_dbi *)slapi_ch_calloc(ctx->startcfg.max_dbs, sizeof(*verify));
+    size_t nverify = 0;
+    int rc;
+
+    /* At cutover a reader may hold the catalog mutex while waiting for the
+     * transaction mutex. Release admission and retry if that happens. */
+    if (staged) {
+        pthread_mutex_lock(&ctx->dbis_lock);
+    } else if (pthread_mutex_trylock(&ctx->dbis_lock)) {
+        slapi_ch_free((void **)&verify);
+        return EBUSY;
+    }
+    rc = mdb_txn_begin(ctx->env, NULL, MDB_RDONLY, &source);
+    if (rc == 0 && mdb_txn_id(source) != snapshot) {
+        rc = EBUSY;
+    }
+    if (rc == 0) {
+        rc = mdb_txn_begin(copy, NULL, 0, &dest);
+    }
+    if (rc == 0) {
+        rc = mdb_dbi_open(dest, NULL, 0, &catalog);
+    }
+    int last = ctx->startcfg.max_dbs - 1;
+    while (last >= 2 && !ctx->dbi_slots[last].dbname) {
+        last--;
+    }
+    for (int i = 2; rc == 0 && i <= last; i++) {
+        dbmdb_dbi_t *slot = &ctx->dbi_slots[i];
+        MDB_dbi db;
+        if (!slot->dbname) {
+            char name[64];
+            snprintf(name, sizeof(name), ".compact-reserved-%d", i);
+            MDB_val key = {strlen(name), name}, value;
+            rc = mdb_get(dest, catalog, &key, &value);
+            if (rc == MDB_NOTFOUND) {
+                rc = mdb_dbi_open(dest, name, MDB_CREATE, &db);
+            } else if (rc == 0) {
+                rc = MDB_KEYEXIST;
+            }
+        } else {
+            MDB_stat old_stat, new_stat;
+            unsigned old_flags, new_flags;
+            MDB_cmp_func *dupcmp = NULL;
+            int flags = 0;
+            const char *base = strrchr(slot->dbname, '/');
+            if (staged && base && (is_dbfile(base + 1, ID2ENTRY) || is_dbfile(base + 1, BE_CHANGELOG_FILE))) {
+                verify[nverify++] = i;
+            }
+            dbmdb_get_file_params(slot->dbname, &flags, &dupcmp);
+            rc = mdb_dbi_open(dest, slot->dbname, 0, &db);
+            if (rc == 0 && slot->cmp_fn) {
+                MDB_cmp_func *cmp = dbmdb_get_dbicmp(i);
+                rc = cmp ? mdb_set_compare(dest, db, cmp) : MDB_DBS_FULL;
+            }
+            if (rc == 0 && dupcmp) {
+                rc = mdb_set_dupsort(dest, db, dupcmp);
+            }
+            if (rc == 0 &&
+                (rc = mdb_stat(source, i, &old_stat)) == 0 &&
+                (rc = mdb_stat(dest, db, &new_stat)) == 0 &&
+                (rc = mdb_dbi_flags(source, i, &old_flags)) == 0 &&
+                (rc = mdb_dbi_flags(dest, db, &new_flags)) == 0 &&
+                (old_stat.ms_entries != new_stat.ms_entries || old_flags != new_flags)) {
+                rc = MDB_CORRUPTED;
+            }
+        }
+        if (rc == 0 && db != (MDB_dbi)i) {
+            rc = MDB_BAD_DBI;
+        }
+    }
+    for (int i = 2; rc == 0 && i <= last; i++) {
+        if (!ctx->dbi_slots[i].dbname) {
+            rc = mdb_drop(dest, i, 1);
+        }
+    }
+    pthread_mutex_unlock(&ctx->dbis_lock);
+    /* Lookups on the live server need dbis_lock. Release it before the
+     * sequential scan; topology and the source read snapshot stay pinned. */
+    for (size_t i = 0; rc == 0 && i < nverify; i++) {
+        rc = verify_compacted_records(source, dest, verify[i]);
+    }
+    slapi_ch_free((void **)&verify);
+    if (source) {
+        mdb_txn_abort(source);
+    }
+    if (rc == 0) {
+        rc = mdb_txn_commit(dest);
+    } else if (dest) {
+        mdb_txn_abort(dest);
+    }
     return rc;
 }
 
@@ -282,7 +427,6 @@ int add_dbi(dbi_open_ctx_t *octx, backend *be, const char *fname, int flags)
 
     /* let create/open the dbi */
     dbmdb_get_file_params(treekey.dbname, &flags2, &dupsort_fn);
-    treekey.env = ctx->env;
     treekey.state.flags = flags | flags2;
     treekey.state.flags &= ~MDB_RDONLY;
     treekey.state.state = DBIST_CLEAN;
@@ -686,6 +830,48 @@ static int dbmdb_global_upgrade(dbmdb_ctx_t *ctx, int olddatavsersion)
     return 0;
 }
 
+/* Startup cache sizing opens and closes an environment on the same
+ * context. Initialize the locks for each open, including offline opens. */
+static int
+dbmdb_init_env_locks(dbmdb_ctx_t *ctx)
+{
+    int rc = pthread_mutex_init(&ctx->dbis_lock, NULL);
+    if (rc) {
+        return rc;
+    }
+    rc = pthread_mutex_init(&ctx->rcmutex, NULL);
+    if (rc == 0) {
+        rc = pthread_rwlock_init(&ctx->dbmdb_env_lock, NULL);
+        if (rc) {
+            pthread_mutex_destroy(&ctx->rcmutex);
+        }
+    }
+    if (rc) {
+        pthread_mutex_destroy(&ctx->dbis_lock);
+    }
+    return rc;
+}
+
+/* Use the server's configured MDB limits for normal and compact-copy opens. */
+int
+dbmdb_open_env(dbmdb_ctx_t *ctx, const char *dir, unsigned flags, mdb_mode_t mode, MDB_env **env)
+{
+    int rc = mdb_env_create(env);
+    if (rc == 0) {
+        rc = mdb_env_set_mapsize(*env, ctx->startcfg.max_size);
+    }
+    if (rc == 0) {
+        rc = mdb_env_set_maxdbs(*env, ctx->startcfg.max_dbs);
+    }
+    if (rc == 0) {
+        rc = mdb_env_set_maxreaders(*env, ctx->startcfg.max_readers);
+    }
+    if (rc == 0) {
+        rc = mdb_env_open(*env, dir, flags, mode);
+    }
+    return rc;
+}
+
 int dbmdb_make_env(dbmdb_ctx_t *ctx, int readOnly, mdb_mode_t mode)
 {
     MDB_env *env = NULL;
@@ -696,6 +882,16 @@ int dbmdb_make_env(dbmdb_ctx_t *ctx, int readOnly, mdb_mode_t mode)
     char size_buffer[10] = {0};
     int rc = 0;
 
+    if (ctx->compact_failed) {
+        return MDB_PANIC;
+    }
+    if (ctx->env) {
+        return EBUSY;
+    }
+    rc = dbmdb_compact_open_home(ctx, readOnly, false);
+    if (rc) {
+        return rc;
+    }
     init_mdbtxn(ctx);
     ctx->readonly = readOnly;
     /* read the info file - log error if comming from db-stat (because db and info is supposed to exists) */
@@ -714,6 +910,8 @@ int dbmdb_make_env(dbmdb_ctx_t *ctx, int readOnly, mdb_mode_t mode)
         ctx->dsecfg = ctx->startcfg;
     }
     if (rc) {
+        close(ctx->home_fd);
+        ctx->home_fd = -1;
         return rc;
     }
     if (readOnly) {
@@ -726,22 +924,8 @@ int dbmdb_make_env(dbmdb_ctx_t *ctx, int readOnly, mdb_mode_t mode)
                       "MDB_NOSYNC enabled.\n");
     }
 
-    rc = mdb_env_create(&env);
-    ctx->env = env;
+    rc = dbmdb_open_env(ctx, ctx->home, flags, mode, &env);
     if (rc == 0) {
-        rc =  mdb_env_set_mapsize(env, ctx->startcfg.max_size);
-    }
-    if (rc == 0) {
-        rc =  mdb_env_set_maxdbs(env, ctx->startcfg.max_dbs);
-    }
-    if (rc == 0) {
-        rc =  mdb_env_set_maxreaders(env, ctx->startcfg.max_readers);
-    }
-    if (rc == 0) {
-        rc =  mdb_env_open(env, ctx->home, flags, mode);
-    }
-    if (rc ==0) {
-        dbmdb_set_is_env_open(true);
         rc = mdb_env_info(env, &envinfo);
     }
     if (rc ==0) { /* Update the INFO file with the real size provided by the db */
@@ -760,6 +944,15 @@ int dbmdb_make_env(dbmdb_ctx_t *ctx, int readOnly, mdb_mode_t mode)
     slapi_log_err(SLAPI_LOG_INFO, "dbmdb_make_env", "MDB environment created with max readers=%d\n", ctx->startcfg.max_readers);
     slapi_log_err(SLAPI_LOG_INFO, "dbmdb_make_env", "MDB environment created with max database instances=%d\n", ctx->startcfg.max_dbs);
 
+    if (rc == 0) {
+        rc = dbmdb_init_env_locks(ctx);
+        if (rc == 0) {
+            ctx->env = env;
+            ctx->raw_env_exported = false;
+            dbmdb_set_is_env_open(true);
+        }
+    }
+
     /* If some upgrade is needed based on libmdb version, then another test must be done here.
      *  and the new test should be based on infofileinfo.libversion
      */
@@ -774,11 +967,15 @@ int dbmdb_make_env(dbmdb_ctx_t *ctx, int readOnly, mdb_mode_t mode)
     if (rc != 0) {
         slapi_log_err(SLAPI_LOG_ERR, "dbmdb_make_env",
                 "Failed to initialize mdb environment err=%d: %s\n", rc, mdb_strerror(rc));
-    }
-    if (rc != 0 && env) {
-        ctx->env = NULL;
-        dbmdb_set_is_env_open(false);
-        mdb_env_close(env);
+        if (ctx->env) {
+            dbmdb_ctx_close(ctx);
+        } else {
+            if (env) {
+                mdb_env_close(env);
+            }
+            close(ctx->home_fd);
+            ctx->home_fd = -1;
+        }
     }
     return rc;
 }
@@ -787,17 +984,15 @@ int dbmdb_make_env(dbmdb_ctx_t *ctx, int readOnly, mdb_mode_t mode)
 void dbmdb_ctx_close(dbmdb_ctx_t *ctx)
 {
     int i;
-    if (ctx->dbi_slots) {
-        /* ASAN report error if the tdestroy call is moved after mdb_env_close env */
-        /* I do not really understand why (because the btree does not refer to mdb resources
-         * except MDB_dbi (which is an integer)
-         */
+
+    if (!ctx->env) {
+        return;
     }
-    if (ctx->env) {
-        dbmdb_set_is_env_open(false);
-        mdb_env_close(ctx->env);
-        ctx->env = NULL;
-    }
+    dbmdb_set_is_env_open(false);
+    mdb_env_close(ctx->env);
+    ctx->env = NULL;
+    close(ctx->home_fd);
+    ctx->home_fd = -1;
     if (ctx->dbi_slots) {
         tdestroy(ctx->dbis_treeroot, free_dbi_node);
         ctx->dbis_treeroot = NULL;
@@ -806,10 +1001,10 @@ void dbmdb_ctx_close(dbmdb_ctx_t *ctx)
         slapi_ch_free((void**)&ctx->dbi_slots);
         dbi_slots = NULL;
         dbi_nbslots = 0;
-        pthread_mutex_destroy(&ctx->dbis_lock);
-        pthread_mutex_destroy(&ctx->rcmutex);
-        pthread_rwlock_destroy(&ctx->dbmdb_env_lock);
     }
+    pthread_mutex_destroy(&ctx->dbis_lock);
+    pthread_mutex_destroy(&ctx->rcmutex);
+    pthread_rwlock_destroy(&ctx->dbmdb_env_lock);
 }
 
 static void
@@ -2016,11 +2211,11 @@ int dbmdb_open_dbi_from_filename(dbmdb_dbi_t **dbi, backend *be, const char *fil
         return MDB_NOTFOUND;
     }
     DBG_LOG(DBGMDB_LEVEL_OTHER, "So far rc = %d", rc);
-    if (ai && ai->ai_key_cmp_fn != (*dbi)->cmp_fn) {
-        if (! (*dbi)->cmp_fn) {
-            rc = dbmdb_update_dbi_cmp_fn(ctx, *dbi, ai->ai_key_cmp_fn, NULL);
+    if (ai && ai->ai_key_cmp_fn != __atomic_load_n(&(*dbi)->cmp_fn, __ATOMIC_ACQUIRE)) {
+        rc = dbmdb_update_dbi_cmp_fn(ctx, *dbi, ai->ai_key_cmp_fn, NULL);
+        if (rc) {
+            return rc;
         }
-        (*dbi)->cmp_fn = ai->ai_key_cmp_fn;
     }
     DBG_LOG(DBGMDB_LEVEL_OTHER, "So far rc = %d", rc);
 
@@ -2196,11 +2391,15 @@ dbdmd_gather_stats(dbmdb_ctx_t *ctx, backend *be)
     }
     pthread_mutex_unlock(&ctx->dbis_lock);
     slapi_ch_free((void**)&dbilist);
+    if (!rc && !be) {
+        rc = mdb_env_stat(ctx->env, &stats->envstat);
+        if (!rc) {
+            rc = mdb_env_info(ctx->env, &stats->envinfo);
+        }
+    }
     rc = END_TXN(&txn, rc);
-    if (!be) {
-        /* Gather env statistics */
-        rc = mdb_env_stat(ctx->env, & stats->envstat);
-        rc = mdb_env_info(ctx->env, & stats->envinfo);
+    if (rc) {
+        dbmdb_free_stats(&stats);
     }
     return stats;
 }
@@ -2248,7 +2447,7 @@ int
 dbmdb_dbicmp(int dbi, const MDB_val *v1, const MDB_val *v2)
 {
     dbmdb_dbi_t *dbi1 = dbmdb_get_dbi_from_slot(dbi);
-    value_compare_fn_type cmp_fn = dbi1 ? dbi1->cmp_fn : NULL;
+    value_compare_fn_type cmp_fn = dbi1 ? __atomic_load_n(&dbi1->cmp_fn, __ATOMIC_ACQUIRE) : NULL;
     struct berval bv1, bv2;
     int rc;
 
@@ -2509,7 +2708,6 @@ dbmdb_privdb_create(dbmdb_ctx_t *ctx, size_t dbsize, ...)
 
     va_start(va, dbsize);
     for (i=0; i<nbdbis; i++) {
-        db->dbis[i].env = db->env;
         db->dbis[i].state.flags = MDB_CREATE;
         db->dbis[i].dbname = va_arg(va, char*);
         if (rc == 0) {

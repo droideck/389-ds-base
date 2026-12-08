@@ -99,13 +99,21 @@ Shared scaffolding is `import.c` + `import.h` (`ImportJob`, the worker structs, 
 
 The two import-thread files are different algorithms, not ports of each other: bdb runs producer/foreman/worker threads over a shared entry FIFO, while mdb adds a dedicated `WRITER` work type (`import.h (WRITER)`) with its own writer queue. Reindex is structurally different too (see the table). This is why the placement rule says evaluate, not mirror.
 
-## MDB maintenance
+## Online MDB compaction
+
+MDB initializes its environment locks on every open and destroys them on close. Startup cache sizing opens and closes a temporary environment on the same context before the normal open (`db-mdb/mdb_misc.c (dbmdb_start_autotune)`, `db-mdb/mdb_instance.c (dbmdb_make_env, dbmdb_ctx_close)`).
 
 The MDB compact task drains in-flight operations using the configuration and suffix backend locks, then reserves the instances with the same busy flags as restore. It checkpoints every configured replica's live RUV before closing or copying the database. If any checkpoint fails, it releases the reservation with the original database and changelog still open (`backend_manager.c (slapi_mdb_compaction_begin)`, `back-ldbm/archive.c (ldbm_reserve_instances)`, `db-mdb/mdb_compact.c (checkpoint_replicas)`).
 
 When compaction rejects a native replication write at backend selection, the server closes the supplier connection so pipelined updates resume from the last applied CSN (`mapping_tree.c (slapi_mapping_tree_select)`). WinSync takes shared maintenance access before reading an incoming DirSync batch and holds it through the cookie save. A total refresh that imports from AD reserves access before resetting the cookie (`windows_inc_protocol.c (windows_inc_run)`, `windows_tot_protocol.c (windows_tot_run)`). Replication can still delete the refresh marker from an agreement during compaction so a server restart does not repeat the request (`repl5_agmt.c (agmt_replica_init_done)`, `dse.c (dse_call_callback)`).
 
 A partial restore reservation leaves each suffix in its previous access mode and applies any read-only setting accepted while that suffix was busy. Rollback holds the reservation but drops the instance mutex while waiting for active operations to drain (`back-ldbm/archive.c (instance_clear_busy)`).
+
+The physical copy uses `mdb_env_copyfd2`. A cold VLV search can populate its record-number cache during the copy. Cutover takes the transaction mutex only when there are no active or waiting transactions, then checks the source transaction ID before replacing the files. A concurrent commit makes the task return LDAP busy for retry. The installed environment reuses the existing logical index and changelog handles (`db-mdb/mdb_compact.c (dbmdb_public_dblayer_compact, compact_environment)`).
+
+Compaction preserves the owner, group, mode and POSIX access ACL of both `data.mdb` and `lock.mdb` before installing the staged files (`db-mdb/mdb_compact.c (compact_environment)`).
+
+Server and dbscan opens share a directory lock. Restore takes it exclusively before applying the backup's index configuration and holds it through file replacement. A busy reader therefore leaves both the current index configuration and data intact. A writable open also resolves any interrupted compact switch before using the database (`db-mdb/mdb_compact.c (dbmdb_compact_open_home)`, `db-mdb/mdb_layer.c (dbmdb_replace_db_files)`). Schedule tools that open LMDB directly, such as `mdb_stat`, outside the compaction window. They bypass this lock when opening the data and lock files.
 
 ## Landmines
 

@@ -724,9 +724,8 @@ error:
 
 /* Ensure that the task status and exit code is properly set */
 static void
-dbmdb_task_finish(ImportJob *job, int ret)
+dbmdb_task_finish(ImportJob *job, const char *instance_name, int ret)
 {
-    ldbm_instance *inst = job->inst;
     char *opname = "importing";
     char *task_dn = "";
 
@@ -746,14 +745,14 @@ dbmdb_task_finish(ImportJob *job, int ret)
             dbmdb_import_log_status_start(job);
         }
         dbmdb_import_log_status_add_line(job, "%s: Finished %s task",
-                                         inst->inst_name, opname);
+                                         instance_name, opname);
         dbmdb_import_log_status_done(job);
         slapi_task_finish(job->task, ret);
         task_dn = slapi_ch_smprintf(" task '%s'", job->task->task_dn);
     }
     slapi_log_err(SLAPI_LOG_INFO, "dbmdb_task_finish",
                   "%s: Finished %s%s. Exit code is %d\n",
-                  inst->inst_name, opname, task_dn, ret);
+                  instance_name, opname, task_dn, ret);
     if (*task_dn) {
         slapi_ch_free_string(&task_dn);
     }
@@ -808,20 +807,9 @@ dbmdb_import_all_done(ImportJob *job, int ret)
             /* Reset USN slapi_counter with the last key of the entryUSN index */
             ldbm_set_last_usn(inst->inst_be);
 
-            /* Bring backend online again:
-             * In lmdb case, the import framework is also used for reindexing
-             * while in bdb case reindexing uses its own code.
-             * So dbmdb_import_all_done is called either after
-             * dbmdb_ldif2db or after dbmdb_db2index while
-             * bdb_import_all_done is only called after bdb_ldif2db.
-             *
-             * dbmdb_db2index uses instance_set_busy_and_readonly
-             * while dbmdb_ldif2db uses slapi_mtn_be_disable
-             * and these functions have to be reverted accordingly.
-             */
-            if (job->flags & FLAG_REINDEXING) {
-                instance_set_not_busy(inst);
-            } else {
+            /* Only import disabled the mapping tree. Reindex keeps its
+             * busy/read-only reservation until the common final cleanup. */
+            if (!(job->flags & FLAG_REINDEXING)) {
                 slapi_mtn_be_enable(inst->inst_be);
             }
             slapi_log_err(SLAPI_LOG_INFO, "dbmdb_import_all_done",
@@ -830,13 +818,6 @@ dbmdb_import_all_done(ImportJob *job, int ret)
 
         }
         ret |= rc;
-    }
-
-    /* Tell that task is finished once everything is back online
-     * (to avoid race condition in CI)
-     */
-    if ((job->task != NULL) && (0 == slapi_task_get_refcount(job->task))) {
-        dbmdb_task_finish(job, ret & ~WARN_SKIPPED_IMPORT_ENTRY);
     }
 
     return ret;
@@ -871,6 +852,8 @@ dbmdb_public_dbmdb_import_main(void *arg)
     ImportCtx_t *ctx = job->writer_ctx;
     backend *be = inst->inst_be;
     int ret = 0;
+    int task_rc = 0;
+    int failed = 0;
     time_t beginning = 0;
     time_t end = 0;
     int status = 0;
@@ -1135,7 +1118,7 @@ error:
             if (job->task) {
                 slapi_task_dec_refcount(job->task);
             }
-            dbmdb_import_all_done(job, ret);
+            task_rc = dbmdb_import_all_done(job, ret) & ~WARN_SKIPPED_IMPORT_ENTRY;
         } else if (NEED_DN_NORM_BT == ret) {
             import_log_notice(job, SLAPI_LOG_NOTICE, "dbmdb_public_dbmdb_import_main",
                               "%s complete. %s needs upgradednformat all.",
@@ -1143,7 +1126,7 @@ error:
             if (job->task) {
                 slapi_task_dec_refcount(job->task);
             }
-            dbmdb_import_all_done(job, ret);
+            task_rc = dbmdb_import_all_done(job, ret) & ~WARN_SKIPPED_IMPORT_ENTRY;
             ret |= WARN_UPGRADE_DN_FORMAT_ALL;
         } else if (NEED_DN_NORM == ret) {
             import_log_notice(job, SLAPI_LOG_NOTICE, "dbmdb_public_dbmdb_import_main",
@@ -1152,7 +1135,7 @@ error:
             if (job->task) {
                 slapi_task_dec_refcount(job->task);
             }
-            dbmdb_import_all_done(job, ret);
+            task_rc = dbmdb_import_all_done(job, ret) & ~WARN_SKIPPED_IMPORT_ENTRY;
             ret |= WARN_UPGRADE_DN_FORMAT;
         } else if (NEED_DN_NORM_SP == ret) {
             import_log_notice(job, SLAPI_LOG_NOTICE, "dbmdb_public_dbmdb_import_main",
@@ -1161,15 +1144,17 @@ error:
             if (job->task) {
                 slapi_task_dec_refcount(job->task);
             }
-            dbmdb_import_all_done(job, ret);
+            task_rc = dbmdb_import_all_done(job, ret) & ~WARN_SKIPPED_IMPORT_ENTRY;
             ret |= WARN_UPGRADE_DN_FORMAT_SPACE;
         } else {
             ret = -1;
-            dbmdb_task_finish(job, ret);
+            task_rc = ret;
+            failed = 1;
         }
     } else if (0 != ret) {
         import_log_notice(job, SLAPI_LOG_ERR, "dbmdb_public_dbmdb_import_main", "%s failed.", opstr);
-        dbmdb_task_finish(job, ret);
+        task_rc = ret;
+        failed = 1;
     } else {
         dblayer_private *priv = NULL;
         struct ldbminfo *li = inst->inst_li;
@@ -1187,7 +1172,7 @@ error:
         if (ctx->dupdn) {
             ret |= ERR_DUPLICATE_DN;
         }
-        dbmdb_import_all_done(job, ret);
+        task_rc = dbmdb_import_all_done(job, ret) & ~WARN_SKIPPED_IMPORT_ENTRY;
 
         /* Import is done, we need to autotune caches */
         priv = (dblayer_private *)li->li_dblayer_private;
@@ -1222,9 +1207,13 @@ error:
     ndn_cache_dec_import_task();
     dbmdb_clear_dirty_flags(be);
 
-
-    /* This instance isn't busy anymore */
-    instance_set_not_busy(job->inst);
+    /* The instance can be deleted as soon as we release its reservation. */
+    char *instance_name = slapi_ch_strdup(inst->inst_name);
+    instance_set_not_busy(inst);
+    if (failed || (job->task && slapi_task_get_refcount(job->task) == 0)) {
+        dbmdb_task_finish(job, instance_name, task_rc);
+    }
+    slapi_ch_free_string(&instance_name);
 
     dbmdb_free_import_ctx(job);
     dbmdb_import_free_job(job);
